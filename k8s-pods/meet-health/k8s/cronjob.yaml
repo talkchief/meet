@@ -1,0 +1,79 @@
+# Meet health check-in (k8s-pods/meet-health/README.md): once a minute, meet_health.py checks HAProxy and
+# each shard's web, Prosody and Jicofo (with the video bridges Jicofo sees) and checks in to the Sentry
+# cron monitor meet-health (interval 1 min, margin 2 min, max runtime 1 min) with ok or error.
+# - One run at a time (Forbid), no retry of a failed run (the next minute is the retry), every run
+#   ends within 50 s, so a run never outlives the monitor's 1-minute max runtime.
+# - The DSN comes from the Secret meet-health-sentry (key dsn), created from the operator, never from
+#   Git (secret.example.yaml). optional: true: without it the runs check and log but send nothing,
+#   instead of failing to start every minute.
+# - Upstream python by digest (the same image as meet-jvb's sidecar), the script from a generated
+#   ConfigMap, standard library only.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: meet-health
+  labels:
+    app.kubernetes.io/name: meet-health
+    app.kubernetes.io/part-of: meet
+spec:
+  schedule: "* * * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: meet-health
+        app.kubernetes.io/part-of: meet
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 50
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: meet-health
+            app.kubernetes.io/part-of: meet
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          nodeSelector:
+            talkchief.io/pool: cowork-wk
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: health
+              image: docker.io/library/python:3.13.17-alpine3.24@sha256:fa0bb0d0cd7c7d6cef30a69094d32ac2b71c7304c87c6107fec100e1ee4eda02
+              command: ["python3", "-I", "/talkchief/meet_health.py"]
+              env:
+                - name: SENTRY_DSN
+                  valueFrom:
+                    secretKeyRef: {name: meet-health-sentry, key: dsn, optional: true}
+                - {name: SENTRY_ENVIRONMENT, value: production}
+                - {name: HEALTH_MONITOR, value: meet-health}
+                - {name: SHARDS, value: "meet-shard-0,meet-shard-1"}
+                - {name: HAPROXY, value: meet-haproxy}
+                # meet-jvb's replicas without KEDA (k8s-pods/meet-jvb): fewer is logged, not failed.
+                - {name: EXPECTED_BRIDGES, value: "2"}
+                - {name: PROBE_TIMEOUT, value: "5"}
+                - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {cpu: 200m, memory: 64Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - {name: talkchief, mountPath: /talkchief, readOnly: true}
+          volumes:
+            - name: talkchief
+              configMap:
+                name: meet-health-script

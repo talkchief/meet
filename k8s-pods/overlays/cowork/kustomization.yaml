@@ -22,6 +22,8 @@ resources:
   - ../../meet-shard/k8s
   - ../../meet-haproxy/k8s
   - ../../meet-jvb/k8s
+  # Health check-in to the Sentry cron monitor meet-health (k8s-pods/meet-health; its Secret from the operator).
+  - ../../meet-health/k8s
 components:
   - ../hetzner
 # Bridge relay (Octo) toggle for this cluster: "false" (off, a meeting lives on one bridge). The test

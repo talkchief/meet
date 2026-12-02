@@ -136,7 +136,7 @@ def merge_map(dst, patch):
 
 
 walk_kustomization(os.path.join(PODS, 'overlays', 'cowork'))
-for name in ('meet-namespace', 'meet-asap', 'meet-events', 'meet-shard', 'meet-haproxy', 'meet-jvb', 'cluster-autoscaler'):
+for name in ('meet-namespace', 'meet-asap', 'meet-events', 'meet-shard', 'meet-haproxy', 'meet-jvb', 'meet-health', 'cluster-autoscaler'):
     check('k8s-pods/%s/k8s' % name in visited, 'the cowork overlay composes k8s-pods/%s' % name)
 check('k8s-pods/overlays/hetzner' in visited, 'the cowork overlay includes the Hetzner component k8s-pods/overlays/hetzner')
 check(all(not any(o['kind'] == 'Secret' for _, o in OBJECTS) for _ in [0]), 'no Secret object is applied from Git')
@@ -474,6 +474,123 @@ check(any(p['port'] == 8065 for r in policies['meet-shard']['spec']['egress'] fo
       and any(p['port'] == 8065 for r in policies['meet-events']['spec']['egress'] for p in r['ports']), 'shards and the events relay may reach Cowork 8065')
 cnp = find('CiliumNetworkPolicy', 'meet-shard-from-bridges')
 check(cnp['spec']['ingress'][0]['toPorts'][0]['ports'] == [{'port': '5222', 'protocol': 'TCP'}], 'bridges (node addresses) may reach Prosody 5222 only')
+
+# ------------------------------------------------------------------ health check-in (k8s-pods/meet-health)
+health = find('CronJob', 'meet-health')
+hjob = health.get('spec', {}).get('jobTemplate', {}).get('spec', {})
+hpod = hjob.get('template', {}).get('spec', {})
+hcontainer = (hpod.get('containers') or [{}])[0]
+check(health.get('spec', {}).get('schedule') == '* * * * *' and health['spec'].get('concurrencyPolicy') == 'Forbid',
+      'meet-health: every minute, one run at a time (the Sentry monitor is a 1-minute interval)')
+check(hjob.get('backoffLimit') == 0 and 0 < hjob.get('activeDeadlineSeconds', 0) < 60,
+      'meet-health: no retry, every run ends within the monitor\'s 1-minute max runtime')
+check(DIGEST.match(hcontainer.get('image', '')) is not None and hcontainer['image'].startswith('docker.io/library/python:'),
+      'meet-health: upstream python pinned by digest (no image of our own)')
+hres = hcontainer.get('resources', {})
+check(all(hres.get(k, {}).get(r) for k in ('requests', 'limits') for r in ('cpu', 'memory')), 'meet-health: cpu and memory requests and limits')
+check(hpod.get('nodeSelector') == {'talkchief.io/pool': 'cowork-wk'} and hpod.get('automountServiceAccountToken') is False
+      and hcontainer.get('securityContext', {}).get('readOnlyRootFilesystem') is True,
+      'meet-health: on the workers, no API token, read-only root file system')
+henv = env_of(hcontainer)
+check(henv.get('SENTRY_DSN', {}).get('valueFrom', {}).get('secretKeyRef') == {'name': 'meet-health-sentry', 'key': 'dsn', 'optional': True},
+      'meet-health: the DSN from Secret meet-health-sentry (optional: runs without it send nothing)')
+check(henv.get('SENTRY_ENVIRONMENT', {}).get('value') == 'production' and henv.get('HEALTH_MONITOR', {}).get('value') == 'meet-health',
+      'meet-health: checks in to monitor meet-health, environment production (the one in error)')
+check(henv.get('SHARDS', {}).get('value') == ','.join(sorted(o['metadata']['name'] for _, o in OBJECTS
+                                                             if o['kind'] == 'Service' and o['metadata']['name'].startswith('meet-shard-'))),
+      'meet-health: SHARDS names every shard Service')
+check(hpod.get('volumes', [{}])[0].get('configMap', {}).get('name') == 'meet-health-script'
+      and 'meet_health.py' in GENERATED.get('meet-health-script', {}), 'meet-health: script from the generated ConfigMap meet-health-script')
+hpol = policies.get('meet-health', {}).get('spec', {})
+hegress = dict((r['to'][0].get('podSelector', {}).get('matchLabels', {}).get('app.kubernetes.io/name', 'world'), {p['port'] for p in r['ports']})
+               for r in hpol.get('egress', []))
+check(hegress == {'meet-haproxy': {8080}, 'meet-shard': {8000}, 'world': {443}},
+      'meet-health may reach HAProxy 8080, the shards\' web 8000 and HTTPS outside the private ranges, nothing else')
+for target, port in (('meet-haproxy', 8080), ('meet-shard', 8000)):
+    pol = policies.get('%s-from-health' % target, {}).get('spec', {})
+    check(pol.get('podSelector') == {'matchLabels': {'app.kubernetes.io/name': target}} and pol.get('policyTypes') == ['Ingress']
+          and pol.get('ingress') == [{'from': [{'podSelector': {'matchLabels': {'app.kubernetes.io/name': 'meet-health'}}}],
+                                      'ports': [{'protocol': 'TCP', 'port': port}]}],
+          '%s admits the health pods on %d only (an added policy; its own stays unchanged)' % (target, port))
+check('/talkchief-shard-health' in read('k8s-pods/meet-shard/k8s/config/custom-meet.conf')
+      and 'monitor-uri /talkchief-haproxy-health' in read('k8s-pods/meet-haproxy/k8s/haproxy.cfg.template'),
+      'meet-health: the shard and HAProxy health pages it reads exist')
+
+spec_health = importlib.util.spec_from_file_location('meet_health', os.path.join(PODS, 'meet-health', 'k8s', 'meet_health.py'))
+meet_health = importlib.util.module_from_spec(spec_health)
+spec_health.loader.exec_module(meet_health)
+url = meet_health.checkin_url('https://abc123@o1.ingest.us.sentry.io/4512', 'meet-health', 'production', 'ok')
+check(url == 'https://o1.ingest.us.sentry.io/api/4512/cron/meet-health/abc123/?environment=production&status=ok',
+      'check-in URL: <host>/api/<project>/cron/<slug>/<public key>/?environment=&status= from the DSN')
+check(meet_health.checkin_url('http://k@sentry.local:9000/sub/7', 'meet-health', 'production', 'error')
+      == 'http://sentry.local:9000/sub/api/7/cron/meet-health/k/?environment=production&status=error',
+      'check-in URL: keeps a port and a path prefix (self-hosted DSN)')
+try:
+    meet_health.checkin_url('not a dsn', 'meet-health', 'production', 'ok')
+    check(False, 'check-in URL: refuses a value that is not a DSN')
+except ValueError:
+    check(True, 'check-in URL: refuses a value that is not a DSN')
+
+MEET = {'bridges': 2, 'prosody': 200, 'haproxy': 200, 'checkins': []}
+
+
+class FakeMeet(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body=b''):
+        self.send_response(code)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == '/talkchief-haproxy-health':
+            self.reply(MEET['haproxy'])
+        elif self.path == '/config.js':
+            self.reply(200, b'var config = {};')
+        elif self.path == '/http-bind':
+            self.reply(MEET['prosody'])
+        elif self.path == '/talkchief-shard-health':
+            if self.headers.get('X-Talkchief-Shard-Check') != '1':
+                self.reply(404)
+            else:
+                self.reply(200, ('{"bridge_selector": {"operational_bridge_count": %d}}' % MEET['bridges']).encode())
+        elif self.path.startswith('/api/4512/cron/meet-health/abc123/'):
+            MEET['checkins'].append(self.path.split('?', 1)[1])
+            self.reply(202)
+        else:
+            self.reply(404)
+
+
+fake = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeMeet)
+threading.Thread(target=fake.serve_forever, daemon=True).start()
+addr = '127.0.0.1:%d' % fake.server_address[1]
+meet_health.RETRY_DELAY = 0
+fake_env = {'SENTRY_DSN': 'http://abc123@%s/4512' % addr, 'SHARDS': '%s,%s' % (addr, addr), 'HAPROXY': addr,
+            'EXPECTED_BRIDGES': '2', 'PROBE_TIMEOUT': '3'}
+names = list(meet_health.build_checks(['meet-shard-0', 'meet-shard-1'], 'meet-haproxy', 1, 2))
+check(names == ['meet-haproxy'] + ['meet-shard-%d-%s' % (n, c) for n in (0, 1) for c in ('web', 'prosody', 'jicofo')],
+      'meet-health checks: HAProxy, then each shard\'s web, Prosody and Jicofo')
+check(meet_health.main(fake_env) == 0 and MEET['checkins'][-1] == 'environment=production&status=ok',
+      'meet-health: everything answers -> one check-in ok, exit 0')
+MEET['bridges'] = 1
+check(meet_health.main(fake_env) == 0 and MEET['checkins'][-1] == 'environment=production&status=ok',
+      'meet-health: one bridge of two is logged, still ok')
+for key, bad_value, what in (('bridges', 0, 'Jicofo sees no video bridge'), ('prosody', 502, 'Prosody down (BOSH 502)'),
+                             ('haproxy', 503, 'HAProxy reaches no shard')):
+    before = MEET[key]
+    MEET[key] = bad_value
+    count = len(MEET['checkins'])
+    check(meet_health.main(fake_env) == 1 and len(MEET['checkins']) == count + 1 and MEET['checkins'][-1] == 'environment=production&status=error',
+          'meet-health: %s -> one check-in error, exit 1' % what)
+    MEET[key] = before
+count = len(MEET['checkins'])
+check(meet_health.main(dict(fake_env, SENTRY_DSN='')) == 0 and len(MEET['checkins']) == count,
+      'meet-health: without the Secret it checks and sends nothing')
+check(meet_health.main(dict(fake_env, SHARDS='127.0.0.1:1', PROBE_TIMEOUT='1')) == 1 and MEET['checkins'][-1].endswith('status=error'),
+      'meet-health: a shard that does not answer -> error')
+fake.shutdown()
 
 # ------------------------------------------------------------------ alert rules
 rules_cm = GENERATED['meet-prometheus-rules']
