@@ -21,6 +21,7 @@ layout is kz5's: `<name>/{image/,k8s/,README.md}`.
 | [`meet-asap`](meet-asap/README.md) | RS256 public-key server for Prosody | upstream nginx-unprivileged by digest |
 | [`meet-events`](meet-events/README.md) | room events to Cowork, call diagnostics | upstream nginx-unprivileged by digest |
 | [`meet-jvb`](meet-jvb/README.md) | video bridges: host network UDP 10000, one per bridge node, graceful drain on scale-in, KEDA autoscaling | upstream jvb by digest; upstream python sidecar by digest |
+| [`meet-health`](meet-health/README.md) | CronJob checking HAProxy, each shard's web, Prosody and Jicofo (and the bridges Jicofo sees) once a minute, with a check-in to the Sentry cron monitor `meet-health` | upstream python by digest |
 | [`cluster-autoscaler`](cluster-autoscaler/README.md) | Cluster Autoscaler, Hetzner provider, node groups `cowork-jvb-{hel,nbg,fsn}` (CPX22); provider-bound, composed only by `overlays/hetzner` | upstream by digest |
 | [`overlays/hetzner`](overlays/hetzner/kustomization.yaml) | kustomize Component with every Hetzner-only piece: the `meet-lb` annotations of `meet-haproxy` and the Cluster Autoscaler | |
 | [`overlays/cowork`](overlays/cowork/kustomization.yaml) | composes every base plus `overlays/hetzner` for the cowork cluster; holds the placeholders and the relay toggle | |

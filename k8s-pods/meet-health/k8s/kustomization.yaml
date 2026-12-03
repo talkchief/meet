@@ -1,0 +1,13 @@
+# Kustomize base of the Meet health check-in to Sentry (k8s-pods/meet-health/README.md): a CronJob on the
+# upstream python image pinned by digest, the script from a generated ConfigMap, and its NetworkPolicies.
+# The Secret meet-health-sentry is not here (secret.example.yaml): it is created from the operator.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: meet
+resources:
+  - cronjob.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  - name: meet-health-script
+    files:
+      - meet_health.py

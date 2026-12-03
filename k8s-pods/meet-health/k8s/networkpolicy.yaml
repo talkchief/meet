@@ -1,0 +1,77 @@
+# Health check pods (CronJob meet-health). k8s-pods/meet-namespace denies everything else and allows DNS.
+# NetworkPolicies add up, so the other pods' own policies stay as they are and these add the extra paths:
+# - out: HAProxy 8080 (its health page, Service port 80), the shards' web 8000 (Service port 80), and
+#   HTTPS outside the private ranges for Sentry's ingest (the check-in);
+# - in, on HAProxy and on the shards: the health pods only, on those same ports. Pod selectors on both
+#   sides: under Cilium an ipBlock (HAProxy's 0.0.0.0/0) does not match a pod of this cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: meet-health
+  labels:
+    app.kubernetes.io/name: meet-health
+    app.kubernetes.io/part-of: meet
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: meet-health
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: meet-haproxy
+      ports:
+        - {protocol: TCP, port: 8080}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: meet-shard
+      ports:
+        - {protocol: TCP, port: 8000}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+      ports:
+        - {protocol: TCP, port: 443}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: meet-haproxy-from-health
+  labels:
+    app.kubernetes.io/name: meet-health
+    app.kubernetes.io/part-of: meet
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: meet-haproxy
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: meet-health
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: meet-shard-from-health
+  labels:
+    app.kubernetes.io/name: meet-health
+    app.kubernetes.io/part-of: meet
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: meet-shard
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: meet-health
+      ports:
+        - {protocol: TCP, port: 8000}
